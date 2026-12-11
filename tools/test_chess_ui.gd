@@ -27,7 +27,8 @@ func tap(p: Vector2) -> void:
 		e.pressed = pressed
 		e.position = p
 		e.global_position = p
-		Input.parse_input_event(e)
+		# Görüntü alanı koordinatı: Windows'ta başsız pencere 0x0 raporlar, Input.parse_input_event ölçekleyip ıskalar.
+		root.push_input(e,true)
 		await frames(2)
 
 func run() -> void:
@@ -75,6 +76,10 @@ func run() -> void:
 		await process_frame
 	verify(chess.session.ply == 2 and chess.session.rules.turn == 1,"Bot replies in rendered game")
 	await capture("chess-bot")
+	await tap(Vector2(941,23))
+	verify(chess.leave_prompt and chess.confirm_action == "win_close","Window close asks first during a game")
+	await tap(Vector2(388,310))
+	verify(not chess.leave_prompt and current_scene == chess,"Cancel keeps the game open")
 	await tap(Vector2(880,24))
 	await tap(Vector2(565,309))
 	await frames(5)

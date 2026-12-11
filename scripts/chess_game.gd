@@ -131,7 +131,9 @@ func _draw() -> void:
 	buttons.clear()
 	draw_rect(Rect2(0,0,960,540),BG)
 	_text("CHALK & FELT   /   SATRANÇ",Vector2(25,31),17,GOLD)
-	_button_draw(Rect2(835,9,98,32),"← Salon","back")
+	_button_draw(Rect2(790,9,100,32),"← Salon","back")
+	_button_draw(Rect2(898,10,26,26),"–","win_min")
+	_button_draw(Rect2(928,10,26,26),"×","win_close")
 	_draw_board()
 	draw_style_box(_box(PANEL,Color("51412d"),13),Rect2(520,47,406,474))
 	if session.started:
@@ -183,7 +185,7 @@ func _draw() -> void:
 			for i in 3:
 				_button_draw(Rect2(540+i*124,211,116,35),Session.Bot.LABELS[i],"d%d"%i,difficulty==i)
 			_button_draw(Rect2(540,255,366,44),"Bota karşı oyna","bot",true)
-			_button_draw(Rect2(540,315,179,42),"Aynı Mac/PC, 2 kişi","local")
+			_button_draw(Rect2(540,315,179,42),"Aynı PC, 2 kişi","local")
 			_button_draw(Rect2(727,315,179,42),"Çevrimiçi masa kur","host")
 			_text("Arkadaşının masa kodu",Vector2(540,397),15,MUTED)
 			_button_draw(Rect2(749,412,157,38),"Kodla katıl","join")
@@ -223,16 +225,23 @@ func _button(id: String) -> void:
 		"copy":
 			DisplayServer.clipboard_set(session.last_code)
 			show_status = "Masa kodu kopyalandı."
-		"back","resign":
+		"back","resign","win_close":
 			if session.started and session.rules.result == "":
 				confirm_action = id
 				leave_prompt = true
 			elif id == "back":
 				_return()
+			elif id == "win_close":
+				_quit()
+		"win_min":
+			if DisplayServer.get_name() != "headless":
+				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MINIMIZED)
 		"confirm":
 			leave_prompt = false
 			if confirm_action == "back":
 				_return()
+			elif confirm_action == "win_close":
+				_quit()
 			else:
 				session.action("resign")
 		"cancel": leave_prompt = false
@@ -250,6 +259,11 @@ func _button(id: String) -> void:
 				promotion.clear()
 				session.request(m)
 	_changed()
+
+## Çerçevesiz pencere (Windows'ta başlık çubuğu yok): kapatma satrançtan da yapılabilmeli.
+func _quit() -> void:
+	session.close()
+	get_tree().quit()
 
 func _return() -> void:
 	session.close()

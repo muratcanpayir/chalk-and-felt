@@ -1,5 +1,5 @@
 ## Tavla sahnesi: 2B `_draw` ile tahta, pullar, zarlar, menü; kural motoru TavlaRules, bot TavlaBot.
-## Test kancaları (kullanıcı argümanları): --shot=<png> --scene=<ad>, --selfplay
+## Test kancaları (kullanıcı argümanları): --shot=<png> --scene=<ad>, --selfplay, --tavla-host [--tavla-code=TVXXXX] / --tavla-join=TVXXXX [--tavla-auto]
 extends Node2D
 
 const VIEW := Vector2(960, 540)
@@ -79,6 +79,23 @@ var win_drag_w := 960
 var snd_tik: AudioStreamPlayer
 var snd_roll: AudioStreamPlayer
 
+## Masa kodu ile online (satrançtaki gibi RelayPeer, "TV" önekli kod). Ev sahibi beyaz (0) ve zarı o atar;
+## misafir koyu (1). Hamleler iki tarafta aynı kural motoruyla doğrulanır.
+const NET_PREF := "TV"
+const NET_PROTO := "chalk-tavla/1"
+const NET_RELAY := "wss://chalk-felt-relay.chalk-felt-relay.workers.dev"
+var online := false             # oyun online sürüyor
+var net: RelayPeer
+var net_host := false
+var my_seat := 0
+var net_inbox: Array = []       # roll / rollreq / turn olayları, sırayla
+var net_greet := false
+var net_hello_at := 0
+var net_note := ""
+var net_auto := false           # test: kendi tarafını bot oynar
+var net_code_arg := ""
+var code_input: LineEdit
+
 
 func _ready() -> void:
 	headless = DisplayServer.get_name() == "headless"
@@ -110,9 +127,41 @@ func _ready() -> void:
 	snd_roll.stream = _rand_stream("res://sfx/kenney_dice-throw-%d.ogg", "res://sfx/tavla_zar_%d.wav", 1.04)
 	snd_roll.volume_db = -6.0
 	add_child(snd_roll)
+	code_input = LineEdit.new()
+	code_input.max_length = 6
+	code_input.placeholder_text = "Ör. TV3K7V"
+	code_input.size = Vector2(185, 36)
+	code_input.add_theme_font_size_override("font_size", 16)
+	code_input.add_theme_color_override("font_color", CREAM)
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color("1a120b")
+	sb.border_color = Color("6a5030")
+	sb.set_border_width_all(1)
+	sb.set_corner_radius_all(8)
+	sb.content_margin_left = 10
+	code_input.add_theme_stylebox_override("normal", sb)
+	var sbf := sb.duplicate()
+	sbf.border_color = GOLD
+	code_input.add_theme_stylebox_override("focus", sbf)
+	code_input.text_submitted.connect(func(_v: String) -> void: _on_button("netjoin"))
+	code_input.visible = false
+	add_child(code_input)
 	rules = TavlaRules.new(1)
 	_rebuild_view()
-	if selfplay:
+	var net_arg := ""
+	for a in OS.get_cmdline_user_args():
+		if a == "--tavla-host":
+			net_arg = "host"
+		elif a.begins_with("--tavla-join="):
+			net_arg = a.substr(13)
+		elif a.begins_with("--tavla-code="):
+			net_code_arg = a.substr(13)
+		elif a == "--tavla-auto":
+			net_auto = true
+	if net_arg != "":
+		selfplay = net_auto
+		_net_connect(net_arg == "host", "" if net_arg == "host" else net_arg)
+	elif selfplay:
 		_start_selfplay()
 	elif shot_path != "":
 		_setup_shot(shot_scene)
@@ -215,6 +264,8 @@ func _hit(p: Vector2) -> Dictionary:
 # ------------------------------------------------------------------ oyun akışı
 
 func _name(s: int) -> String:
+	if online:
+		return "Sen" if s == my_seat else "Rakip"
 	if selfplay:
 		return "Bot %s" % ["A", "B"][s]
 	if vs_bot:
@@ -271,6 +322,7 @@ func _new_match_state(bot_mode: bool) -> void:
 
 
 func _start_match(bot_mode: bool) -> void:
+	_net_close()
 	gen += 1
 	var g := gen
 	_new_match_state(bot_mode)
@@ -293,11 +345,16 @@ func _start_selfplay() -> void:
 	_opening(g)
 
 
-func _opening(g: int) -> void:
+## throws boşsa açılış zarları burada atılır; online misafir ev sahibinin attıklarını verir.
+func _opening(g: int, throws: Array = []) -> void:
 	phase = P_OPEN
 	status = "İlk zarlar…"
 	_dirty()
-	var throws := rules.opening()
+	if throws.is_empty():
+		throws = rules.opening()
+	else:
+		var last: Array = throws[throws.size() - 1]
+		rules.turn = 0 if int(last[0]) > int(last[1]) else 1
 	for i in throws.size():
 		var t: Array = throws[i]
 		rolling = true
@@ -309,6 +366,8 @@ func _opening(g: int) -> void:
 		rolling = false
 		if t[0] == t[1]:
 			status = "Berabere (%d – %d), tekrar atılıyor" % [t[0], t[1]]
+		elif online and not selfplay:
+			status = "Sen %d — Rakip %d, %s" % [t[my_seat], t[1 - my_seat], "sen başlıyorsun" if rules.turn == my_seat else "rakip başlıyor"]
 		elif selfplay:
 			status = "%d – %d" % [t[0], t[1]]
 		elif vs_bot:
@@ -343,19 +402,37 @@ func _next() -> void:
 		return
 	if rules.winner() >= 0:
 		return
-	if seat_bot[rules.turn]:
+	if online and rules.turn != my_seat:
+		_remote_turn(g)
+	elif seat_bot[rules.turn]:
 		_bot_turn(g)
 	else:
 		phase = P_ROLL
-		status = "Zar at" if vs_bot else "%s: zar at" % _name(rules.turn)
+		status = "Zar at" if vs_bot or online else "%s: zar at" % _name(rules.turn)
 		_dirty()
 
 
+## Zar: yerelde kendi rng'si. Online'da zarı ev sahibi atar: misafir kendi sırasında "rollreq" yollar,
+## ev sahibi atıp "roll" ile bildirir; sıra ev sahibindeyse doğrudan atıp bildirir.
 func _roll_anim(g: int) -> void:
-	rules.roll()
 	rolling = true
 	_play(snd_roll)
 	_dirty()
+	if not online:
+		rules.roll()
+	elif net_host:
+		if rules.turn != my_seat:
+			if await _net_wait(g, "rollreq") == null:
+				return
+		rules.roll()
+		_net_send({"t": "roll", "d": [rules.dice[0], rules.dice[1]]})
+	else:
+		if rules.turn == my_seat:
+			_net_send({"t": "rollreq"})
+		var ev: Variant = await _net_wait(g, "roll")
+		if ev == null:
+			return
+		rules.set_dice(int(ev["d"][0]), int(ev["d"][1]))
 	await _w(0.35)
 	if g != gen:
 		return
@@ -368,7 +445,7 @@ func _move_status() -> String:
 	var left: Array = rules._dice_left(partial)
 	if left.is_empty():
 		return ""
-	var pre := "" if vs_bot else "%s · " % _name(rules.turn)
+	var pre := "" if vs_bot or online else "%s · " % _name(rules.turn)
 	if rules.dice.size() == 4:
 		return "%sOyna: %d ×%d" % [pre, left[0], left.size()]
 	var sl := []
@@ -440,6 +517,41 @@ func _bot_turn(g: int) -> void:
 	_commit(g)
 
 
+## Online rakibin sırası: zarı bekle (ya da ev sahibiysen at), sonra rakibin hamlesini bekle, doğrula, kaydırarak oyna.
+func _remote_turn(g: int) -> void:
+	phase = P_BOT
+	status = "Rakip zar atıyor…"
+	_dirty()
+	await _roll_anim(g)
+	if g != gen:
+		return
+	if rules.max_moves == 0:
+		_no_move(g)
+		return
+	status = "Rakip oynuyor: %s" % _dice_text()
+	_dirty()
+	var ev: Variant = await _net_wait(g, "turn")
+	if ev == null:
+		return
+	var mv: Array = ev["m"]
+	if not rules.is_legal_turn(mv):
+		_net_drop("Hamle eşitlemesi koptu.")
+		return
+	for m in mv:
+		await _w(0.3)
+		if g != gen:
+			return
+		await _animate_step(m)
+		if g != gen:
+			return
+		partial.append(m)
+		_dirty()
+	await _w(0.25)
+	if g != gen:
+		return
+	_commit(g)
+
+
 func _dice_text() -> String:
 	if rules.dice.size() == 4:
 		return "%d ×4" % rules.dice[0]
@@ -485,7 +597,11 @@ func _animate_step(m: Array) -> void:
 
 
 func _commit(g: int) -> void:
+	var mine := online and rules.turn == my_seat
+	var sent := partial.duplicate(true)
 	var ok := rules.apply_turn(partial)
+	if ok and mine and not sent.is_empty():
+		_net_send({"t": "turn", "m": sent})
 	if not ok:
 		print("TAVLA_ERR gecersiz hamle ", partial)
 		if selfplay:
@@ -516,7 +632,9 @@ func _game_over(g: int) -> void:
 	var marsl := "" if pts == 1 else (" Mars!" if pts == 2 else " Çifte mars!")
 	if selfplay:
 		print("TAVLA_GAME %d %d" % [w, pts])
-	if vs_bot:
+	if online and not selfplay:
+		status = ("Kazandın! +%d" if w == my_seat else "Rakip kazandı +%d") % pts + ("" if pts == 1 else marsl)
+	elif vs_bot:
 		if w == 0:
 			status = "Kazandın! +1" if pts == 1 else ("Mars! +2" if pts == 2 else "Çifte mars! +3")
 		else:
@@ -536,6 +654,10 @@ func _after_score() -> void:
 		phase = P_MATCH
 		if selfplay:
 			print("TAVLA_MATCH %d-%d" % [rules.score[0], rules.score[1]])
+			if online:
+				# karşı taraf da bitirsin diye kısa bekle (relay paketleri yolda olabilir)
+				await get_tree().create_timer(1.5).timeout
+				_net_close()
 			get_tree().quit()
 			return
 		status = ""
@@ -545,16 +667,24 @@ func _after_score() -> void:
 	_next()
 
 
-func _resign() -> void:
-	if not game_active or phase == P_MATCH or phase == P_OVER or phase == P_OPEN:
+func _resign(remote := false) -> void:
+	# rakibin pesi her an kabul (o taraf bizden ileride olabilir: açılış / oyun sonu beklemesi)
+	if not game_active or phase == P_MATCH or (not remote and (phase == P_OVER or phase == P_OPEN)):
 		return
 	gen += 1
 	var g := gen
 	var seat := rules.turn if not vs_bot else 0
+	if online:
+		seat = 1 - my_seat if remote else my_seat
+		net_inbox.clear()
+		if not remote:
+			_net_send({"t": "resign"})
 	rules.resign(seat)
 	menu_open = false
 	phase = P_OVER
 	status = "%s pes etti, +1 %s" % [_name(seat), _name(1 - seat)]
+	if online:
+		status = "Rakip pes etti, +1 sana" if remote else "Pes ettin, +1 rakibe"
 	partial = []
 	opts = []
 	sel = -1
@@ -873,6 +1003,7 @@ func _on_button(id: String) -> void:
 			if not headless:
 				DisplayServer.window_set_mode(DisplayServer.WINDOW_MODE_MINIMIZED)
 		"close":
+			_net_close()
 			get_tree().quit()
 		"undo":
 			_undo()
@@ -897,10 +1028,30 @@ func _on_button(id: String) -> void:
 		"resign":
 			_resign()
 		"back":
+			_net_close()
 			get_tree().change_scene_to_file("res://main.tscn")
 		"again":
-			_start_match(vs_bot)
+			if online:
+				if net_host:
+					_net_begin_match()
+				else:
+					_net_send({"t": "again"})
+					status = "Ev sahibinin yeni maçı başlatması bekleniyor…"
+			else:
+				_start_match(vs_bot)
+		"nethost":
+			_net_connect(true, "")
+		"netjoin":
+			_net_connect(false, code_input.text)
+		"netcancel":
+			_net_close()
+			net_note = ""
+		"copycode":
+			if net != null:
+				DisplayServer.clipboard_set(net.code)
+				net_note = "Masa kodu kopyalandı."
 		"mainmenu":
+			_net_close()
 			gen += 1
 			game_active = false
 			phase = P_NONE
@@ -910,6 +1061,8 @@ func _on_button(id: String) -> void:
 
 
 func _process(delta: float) -> void:
+	if net != null:
+		_net_poll()
 	var need := false
 	if rolling:
 		roll_tick -= delta
@@ -1005,9 +1158,13 @@ func _draw() -> void:
 	_draw_pieces()
 	_draw_marks_top()
 	_draw_dice()
+	code_input.visible = menu_open and net == null and not game_active
 	if menu_open:
 		draw_rect(Rect2(0, STRIP, VIEW.x, VIEW.y - STRIP), Color(0.03, 0.02, 0.01, 0.72))
-		_draw_menu()
+		if net != null and not online:
+			_draw_lobby()
+		else:
+			_draw_menu()
 	elif phase == P_MATCH:
 		draw_rect(Rect2(0, STRIP, VIEW.x, VIEW.y - STRIP), Color(0.03, 0.02, 0.01, 0.6))
 		_draw_match_over()
@@ -1210,7 +1367,9 @@ func _draw_dice() -> void:
 		_draw_die(c, int(vals[i]), 0.35 if used[i] else 1.0)
 		if not open_dice.is_empty() and not rolling:
 			var lb: String = "Sen" if i == 0 else "Bot"
-			if not vs_bot:
+			if online:
+				lb = _name(i)
+			elif not vs_bot:
 				lb = "Oyuncu %d" % (i + 1)
 			if selfplay:
 				lb = "Bot %s" % ["A", "B"][i]
@@ -1251,7 +1410,8 @@ func _draw_strip() -> void:
 
 
 func _draw_menu() -> void:
-	var h := 346.0 + (52.0 if game_active else 0.0)
+	var note := net_note != "" and not game_active
+	var h := 394.0 + (52.0 if game_active else 0.0) + (22.0 if note else 0.0)
 	var pr := Rect2((VIEW.x - 420.0) * 0.5, (VIEW.y - h) * 0.5 + 14.0, 420.0, h)
 	_panel(pr, 14)
 	_s("Tavla", pr.position.x, pr.position.y + 46, 30, GOLD, true, HORIZONTAL_ALIGNMENT_CENTER, pr.size.x)
@@ -1262,8 +1422,16 @@ func _draw_menu() -> void:
 	for i in 3:
 		_btn(Rect2(x + i * 130.0, y, 120, 34), LEVELS[i], "lv%d" % i, level == i, 14)
 	y += 48.0
-	_btn(Rect2(x, y, 380, 42), "Aynı PC, 2 kişi", "hot", false, 17)
-	y += 56.0
+	_btn(Rect2(x, y, 185, 42), "Aynı PC, 2 kişi", "hot", false, 16)
+	_btn(Rect2(x + 195.0, y, 185, 42), "Online masa kur", "nethost", false, 16)
+	y += 50.0
+	code_input.position = Vector2(x, y)
+	_btn(Rect2(x + 195.0, y, 185, 36), "Kodla katıl", "netjoin", false, 15)
+	y += 46.0
+	if note:
+		_s(net_note, pr.position.x, y + 4.0, 13, GOLD, false, HORIZONTAL_ALIGNMENT_CENTER, pr.size.x)
+		y += 22.0
+	y += 4.0
 	_s("Maç", x, y + 22.0, 14, Color(1, 0.95, 0.86, 0.75), true)
 	_btn(Rect2(x + 90.0, y, 140, 34), "5 puan", "t5", target == 5, 14)
 	_btn(Rect2(x + 240.0, y, 140, 34), "7 puan", "t7", target == 7, 14)
@@ -1283,7 +1451,9 @@ func _draw_match_over() -> void:
 	_panel(pr, 14)
 	var w := rules.match_winner()
 	var title := ""
-	if vs_bot:
+	if online:
+		title = "Maçı kazandın!" if w == my_seat else "Maçı rakip kazandı"
+	elif vs_bot:
 		title = "Maçı kazandın!" if w == 0 else "Maçı bot kazandı"
 	else:
 		title = "%s kazandı!" % _name(w)
@@ -1292,6 +1462,216 @@ func _draw_match_over() -> void:
 	_s("%d puanlık maç" % rules.target, pr.position.x, pr.position.y + 132, 12, Color(1, 0.95, 0.86, 0.6), false, HORIZONTAL_ALIGNMENT_CENTER, pr.size.x)
 	_btn(Rect2(pr.position.x + 25, pr.position.y + 156, 140, 42), "Tekrar oyna", "again", false, 15, true)
 	_btn(Rect2(pr.position.x + 175, pr.position.y + 156, 140, 42), "Ana menü", "mainmenu", false, 15)
+
+
+# ------------------------------------------------------------------ online (masa kodu)
+
+func _net_connect(as_host: bool, code: String) -> void:
+	_net_close()
+	gen += 1
+	game_active = false
+	phase = P_NONE
+	menu_open = true
+	status = ""
+	code = code.strip_edges().to_upper()
+	if not as_host and (code.length() != 6 or not code.begins_with(NET_PREF) or not RelayPeer.looks_like_code(code)):
+		net_note = "TV ile başlayan 6 karakterli kodu yaz."
+		_dirty()
+		return
+	net_host = as_host
+	my_seat = 0 if as_host else 1
+	net_inbox.clear()
+	net_greet = false
+	net = RelayPeer.new()
+	net.generated_prefix = NET_PREF
+	var url := OS.get_environment("CF_RELAY")
+	var room := code
+	if as_host:
+		room = net_code_arg.to_upper() if net_code_arg != "" else NET_PREF + RelayPeer.new_code()
+	if net.start(NET_RELAY if url.is_empty() else url, room, as_host) != OK:
+		net = null
+		net_note = "Masa sunucusuna bağlanılamadı."
+	else:
+		net_note = "Masa sunucusuna bağlanılıyor…"
+	_dirty()
+
+
+func _net_close() -> void:
+	if net != null:
+		net.close()
+		net = null
+	if online:
+		gen += 1
+	online = false
+	net_inbox.clear()
+	net_greet = false
+
+
+func _net_send(d: Dictionary) -> void:
+	if net == null or not net.other_ok:
+		return
+	d["protocol"] = NET_PROTO
+	d["g"] = rules.games
+	net.put_packet(JSON.stringify(d).to_utf8_buffer())
+
+
+## Bağlantı koptu / eşitleme bozuldu: oyunu bitir, menüde sebebi göster.
+func _net_drop(why: String) -> void:
+	print("TAVLA_NET_DROP ", why)
+	_net_close()
+	gen += 1
+	game_active = false
+	phase = P_NONE
+	menu_open = true
+	status = ""
+	net_note = why
+	_dirty()
+	if net_auto:
+		get_tree().quit()
+
+
+## Sıradaki oyun olayını bekle (roll / rollreq / turn). Eski oyundan kalan olay atlanır; beklenmeyen olay = eşitleme hatası.
+func _net_wait(g: int, kind: String) -> Variant:
+	while true:
+		if g != gen:
+			return null
+		while not net_inbox.is_empty():
+			var ev: Dictionary = net_inbox.pop_front()
+			if int(ev.get("g", -1)) < rules.games:
+				continue
+			if ev["t"] == kind:
+				return ev
+			_net_drop("Oyun eşitlemesi koptu.")
+			return null
+		await get_tree().process_frame
+	return null
+
+
+func _net_begin_match() -> void:
+	gen += 1
+	var g := gen
+	_net_state()
+	var throws := rules.opening()
+	_net_send({"t": "start", "target": target, "throws": throws})
+	_opening(g, throws)
+
+
+func _net_state() -> void:
+	_new_match_state(false)
+	online = true
+	net_inbox.clear()
+	seat_bot = [net_auto, net_auto]
+	seat_bot[1 - my_seat] = true
+	bots = [null, null]
+	if net_auto:
+		bots[my_seat] = TavlaBot.new(2, randi())
+	code_input.visible = false
+
+
+static func _int_in(v: Variant, lo: int, hi: int) -> bool:
+	return (v is int or v is float) and float(v) == floorf(float(v)) and float(v) >= lo and float(v) <= hi
+
+
+func _net_packet(p: PackedByteArray) -> void:
+	if p.is_empty() or p.size() > 2048:
+		return
+	var d: Variant = JSON.parse_string(p.get_string_from_utf8())
+	if not d is Dictionary or d.get("protocol") != NET_PROTO or not d.get("t") is String:
+		return
+	var t: String = d["t"]
+	if not _int_in(d.get("g"), 0, 1000):
+		return
+	match t:
+		"hello":
+			if net_host and not online:
+				_net_begin_match()
+		"again":
+			if net_host and online and phase == P_MATCH:
+				_net_begin_match()
+		"start":
+			if net_host or not (_int_in(d.get("target"), 1, 15) and d.get("throws") is Array):
+				return
+			var throws: Array = d["throws"]
+			if throws.is_empty() or throws.size() > 50:
+				return
+			for th in throws:
+				if not (th is Array and th.size() == 2 and _int_in(th[0], 1, 6) and _int_in(th[1], 1, 6)):
+					return
+			var last: Array = throws[throws.size() - 1]
+			if int(last[0]) == int(last[1]):
+				return
+			gen += 1
+			var g := gen
+			target = int(d["target"])
+			_net_state()
+			rules.target = target
+			var clean := []
+			for th in throws:
+				clean.append([int(th[0]), int(th[1])])
+			_opening(g, clean)
+		"resign":
+			if online:
+				_resign(true)
+		"roll":
+			if not net_host and online and d.get("d") is Array and d["d"].size() == 2 and _int_in(d["d"][0], 1, 6) and _int_in(d["d"][1], 1, 6):
+				net_inbox.append(d)
+		"rollreq":
+			if net_host and online:
+				net_inbox.append(d)
+		"turn":
+			if online and d.get("m") is Array and d["m"].size() <= 4:
+				var mv := []
+				for m in d["m"]:
+					if not (m is Array and m.size() == 3 and _int_in(m[0], 0, 25) and _int_in(m[1], 0, 25) and _int_in(m[2], 1, 6)):
+						return
+					mv.append([int(m[0]), int(m[1]), int(m[2])])
+				d["m"] = mv
+				net_inbox.append(d)
+
+
+func _net_poll() -> void:
+	net.poll()
+	if not net.fail.is_empty():
+		_net_drop(net.fail)
+		return
+	if not online and net_host and net.hosted and not net.other_ok:
+		net_note = "Arkadaşını bekliyorsun: kodu ona gönder."
+	if net.other_ok and not net_greet:
+		net_greet = true
+		net_hello_at = Time.get_ticks_msec()
+		net_note = "Arkadaşın geldi, tavla kuruluyor…"
+		if not net_host:
+			_net_send({"t": "hello"})
+		_dirty()
+	if net_greet and not net.other_ok:
+		_net_drop("Rakip masadan ayrıldı.")
+		return
+	if net_greet and not online and Time.get_ticks_msec() - net_hello_at > 10000:
+		_net_drop("Rakibinde online tavla destekleyen sürüm açık olmalı.")
+		return
+	var budget := 64
+	while net != null and net.get_available_packet_count() > 0 and budget > 0:
+		_net_packet(net.get_packet())
+		budget -= 1
+	if not online:
+		_dirty()
+
+
+func _draw_lobby() -> void:
+	var pr := Rect2((VIEW.x - 420.0) * 0.5, 130.0, 420.0, 290.0)
+	_panel(pr, 14)
+	_s("Online tavla", pr.position.x, pr.position.y + 44, 26, GOLD, true, HORIZONTAL_ALIGNMENT_CENTER, pr.size.x)
+	var x := pr.position.x + 20.0
+	if net_host:
+		var code_txt := net.code if net.hosted else "Bağlanılıyor…"
+		_s("Masa kodu", pr.position.x, pr.position.y + 84, 14, Color(1, 0.95, 0.86, 0.7), false, HORIZONTAL_ALIGNMENT_CENTER, pr.size.x)
+		_s(code_txt, pr.position.x, pr.position.y + 134, 42, CREAM, true, HORIZONTAL_ALIGNMENT_CENTER, pr.size.x)
+		if net.hosted:
+			_btn(Rect2(x, pr.position.y + 156, 380, 38), "Masa kodunu kopyala", "copycode", false, 15, true)
+	else:
+		_s("Masaya bağlanılıyor…", pr.position.x, pr.position.y + 120, 20, CREAM, true, HORIZONTAL_ALIGNMENT_CENTER, pr.size.x)
+	_s(net_note, pr.position.x, pr.position.y + 222, 14, GOLD, false, HORIZONTAL_ALIGNMENT_CENTER, pr.size.x)
+	_btn(Rect2(x, pr.position.y + 238, 380, 36), "İptal", "netcancel", false, 14)
 
 
 # ------------------------------------------------------------------ test kancaları
